@@ -1,0 +1,48 @@
+stages:
+  - test
+  - build
+  - deploy
+
+test:
+  stage: test
+  tags:
+    - shell
+  script:
+    - docker build -t dcrm-test:latest ./dcrm
+    - docker run --rm
+      --entrypoint python
+      -e DJANGO_SECRET_KEY=test-secret-key
+      -e DEBUG=True
+      -e DB_HOST=""
+      dcrm-test:latest
+      manage.py check
+    - docker rmi dcrm-test:latest
+
+build:
+  stage: build
+  tags:
+    - shell
+  script:
+    - echo "Build en cours..."
+    - cd dcrm && docker build -t dcrm-app:latest .
+    - echo "Build terminé"
+  only:
+    - main
+
+deploy:
+  stage: deploy
+  tags:
+    - shell
+  script:
+    - mkdir -p dcrm/secrets
+    - echo "$DB_PASSWORD" > dcrm/secrets/db_password.txt
+    - echo "$DB_ROOT_PASSWORD" > dcrm/secrets/db_root_password.txt
+    - echo "$DJANGO_SECRET_KEY" > dcrm/secrets/django_key.txt
+    - cd dcrm && docker compose down
+    - cd dcrm && docker compose up -d
+    - echo "Application disponible sur http://localhost:8000"
+  after_script:
+    - chmod -R 777 dcrm/secrets/ 2>/dev/null || true
+    - rm -rf dcrm/secrets/
+  only:
+    - main

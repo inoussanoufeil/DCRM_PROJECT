@@ -1,0 +1,24 @@
+# --- Environnement et Secrets ---
+.env
+#  On ignore tout le contenu du dossier secrets pour ne pas envoyer les mots de passe
+secrets/*.txt
+
+# --- Python  ---
+virt/
+env/
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+db.sqlite3
+
+# --- Docker ---
+# On ignore généralement les fichiers de logs Docker
+.docker/
+*.log
+
+# --- OS / IDE ---
+.DS_Store
+.vscode/
+.idea/

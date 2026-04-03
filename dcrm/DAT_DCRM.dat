@@ -1,0 +1,412 @@
+================================================================================
+   DOCUMENT D'ARCHITECTURE TECHNIQUE (DAT)
+   Projet : DCRM — Django Customer Relationship Manager
+   Stack   : Django 5.2 · MySQL 8 · Docker · GitLab CI/CD
+================================================================================
+
+--------------------------------------------------------------------------------
+1. DESCRIPTION GÉNÉRALE DU PROJET
+--------------------------------------------------------------------------------
+
+1.1 Contexte et Objectifs
+--------------------------
+DCRM (Django Customer Relationship Manager) est une application web de gestion
+de la relation client développée avec le framework Django (Python 3.12).
+Elle permet à une organisation de centraliser, consulter et gérer ses contacts
+clients au travers d'une interface web sécurisée.L'objectif principal est de fournir
+un outil interne simple, déployable rapidement via Docker Compose, avec une gestion
+sécurisée des secrets et une pipeline CI/CD automatisée sous GitLab.
+
+1.2 Fonctionnalités Principales
+---------------------------------
+  - Authentification des utilisateurs (login / logout)
+  - Gestion CRUD des enregistrements clients
+  - Interface d'administration Django intégrée (/admin)
+  - Connexion sécurisée à une base de données MySQL
+  - Gestion des migrations de base de données automatisée au démarrage
+
+1.3 Périmètre Technique
+------------------------
+  Composant            | Technologie / Version
+  ---------------------|---------------------------------------
+  Backend              | Django 5.2.1 (Python 3.12)
+  Base de données      | MySQL 8.0
+  Serveur applicatif   | Django runserver (port 8000)
+  Conteneurisation     | Docker + Docker Compose
+  CI/CD                | GitLab CI/CD (Runner shell)
+  Gestion secrets      | Docker Secrets (fichiers montés)
+  Image de base        | python:3.12-slim (multi-stage build)
+
+1.4 Structure du Projet
+------------------------
+  dcrm/
+  ├── dcrm/                  # Configuration Django (settings, urls, wsgi)
+  │   ├── settings.py
+  │   ├── urls.py
+  │   └── wsgi.py
+  ├── website/               # Application principale (CRUD clients)
+  ├── secrets/               # Fichiers secrets (dans .gitignore)
+  │   ├── db_password.txt
+  │   ├── db_root_password.txt
+  │   └── django_key.txt
+  ├── Dockerfile
+  ├── docker-compose.yml
+  ├── entrypoint.sh
+  ├── manage.py
+  └── requirements.txt
+
+1.5 Dépendances Python (requirements.txt)
+------------------------------------------
+  - Django==5.2.1
+  - mysqlclient==2.2.7
+  - mysql-connector-python==9.5.0
+  - asgiref==3.11.0
+  - sqlparse==0.5.5
+  - tzdata==2025.3
+
+--------------------------------------------------------------------------------
+2. SCHÉMAS D'ARCHITECTURE
+--------------------------------------------------------------------------------
+
+2.1 Architecture Applicative Globale
+--------------------------------------
+L'application repose sur une architecture deux-tiers conteneurisée, orchestrée
+par Docker Compose et exposée localement sur le port 8000.
+
+  +-------------------------------------------------------------+
+  |              HÔTE (Serveur / Machine CI)                    |
+  |                                                             |
+  |   +-------------------+      +-------------------------+   |
+  |   |   dcrm-app        |      |   dcrm-db               |   |
+  |   |   (Django 5.2)    | ---> |   (MySQL 8.0)           |   |
+  |   |   Port : 8000     |      |   Port : 3306 (interne) |   |
+  |   +-------------------+      +-------------------------+   |
+  |          |                              |                   |
+  |    /run/secrets/                 db_data (volume)          |
+  +-------------------------------------------------------------+
+          ^
+          | Port 8000 exposé vers le navigateur client
+
+2.2 Détail des Composants
+--------------------------
+  Conteneur dcrm-app (Application Django) :
+    - Image construite localement via Dockerfile (multi-stage build)
+    - Expose le port 8000 sur l'hôte
+    - Reçoit les secrets via /run/secrets/db_password et /run/secrets/django_key
+    - Attend que le conteneur db soit sain (healthcheck) avant de démarrer
+    - Exécute entrypoint.sh : attente DB -> migrations -> démarrage serveur
+
+  Conteneur dcrm-db (Base de données MySQL) :
+    - Image officielle mysql:8.0
+    - Credentials injectés via Docker Secrets (/run/secrets/)
+    - Volume persistant db_data pour la durabilité des données
+    - Healthcheck : mysqladmin ping toutes les 10s, 5 tentatives max
+    - Non exposé à l'extérieur du réseau Docker
+
+2.3 Secrets Docker
+-------------------
+Les secrets sont montés en lecture seule dans les conteneurs :
+
+  /run/secrets/db_password       -> mot de passe utilisateur MySQL
+  /run/secrets/db_root_password  -> mot de passe root MySQL
+  /run/secrets/django_key        -> clé secrète Django
+
+Lecture dans settings.py via la fonction get_secret() :
+  - Tente d'abord /run/secrets/<nom>
+  - Fallback sur variable d'environnement si absent
+
+2.4 Flux de Communication
+--------------------------
+  Source              | Destination   | Protocole/Port | Données échangées
+  --------------------|---------------|----------------|----------------------
+  Navigateur / CI     | dcrm-app      | HTTP :8000     | Requêtes HTTP Django
+  dcrm-app            | dcrm-db       | TCP :3306      | SQL (MySQLdb)
+  Docker Engine       | app & db      | —              | Montage /run/secrets/
+  GitLab Runner       | Docker Engine | CLI            | docker compose up/down
+
+2.5 Flux de Démarrage
+----------------------
+  1. Le service db démarre, MySQL s'initialise
+  2. Healthcheck : mysqladmin ping (timeout 10s, 5 retries)
+  3. Une fois db "healthy", dcrm-app démarre (depends_on: service_healthy)
+  4. entrypoint.sh :
+       a. Lit les secrets depuis /run/secrets/
+       b. Attend la disponibilité MySQL (boucle Python MySQLdb)
+       c. Execute : python manage.py migrate --noinput
+       d. Lance   : python manage.py runserver 0.0.0.0:8000
+
+2.6 Volume Persistant
+----------------------
+  db_data:/var/lib/mysql  -> les données MySQL survivent aux redémarrages
+
+2.7 Dockerfile (Multi-Stage Build)
+------------------------------------
+  Stage 1 — builder (python:3.12-slim) :
+    - Installation des dépendances système (libmysqlclient-dev, build-essential)
+    - pip install requirements.txt dans /install
+
+  Stage 2 — runtime (python:3.12-slim) :
+    - Copie uniquement /install depuis builder (pas les outils de compilation)
+    - Copie le code source
+    - ENTRYPOINT : entrypoint.sh
+    - CMD : python manage.py runserver 0.0.0.0:8000
+
+--------------------------------------------------------------------------------
+3. PIPELINE CI/CD
+--------------------------------------------------------------------------------
+
+3.1 Vue d'ensemble
+-------------------
+Pipeline GitLab CI/CD défini dans .gitlab-ci.yml
+Runner        : MON-RURRER-2 (tag: shell) — accès direct au daemon Docker
+Déclenchement : push sur la branche main
+
+  Push branche main
+         |
+         v
+  +---------------------------+
+  |  Stage : TEST             |
+  |  - Build image de test    |
+  |  - manage.py check        |
+  |  - Suppression image test |
+  +----------+----------------+
+             | succès
+             v
+  +---------------------------+
+  |  Stage : BUILD            |
+  |  docker build dcrm-app    |
+  +----------+----------------+
+             | succès
+             v
+  +---------------------------+
+  |  Stage : DEPLOY           |
+  |  secrets -> compose up -d |
+  +----------+----------------+
+             | after_script : chmod + rm -rf secrets/
+             v
+      App disponible sur http://localhost:8000
+
+3.2 Stage : test
+-----------------
+  Runner    : tag shell
+  Condition : Toutes les branches
+
+  Détail des étapes :
+
+    1. Construction d'une image Docker de test :
+         docker build -t dcrm-test:latest ./dcrm
+
+    2. Vérification de la configuration Django via manage.py check.
+       L'entrypoint.sh est volontairement court-circuité avec --entrypoint python
+       pour éviter la boucle d'attente MySQL (inutile en phase de test).
+       Des variables factices sont injectées pour satisfaire Django :
+
+         docker run --rm \
+           --entrypoint python \
+           -e DJANGO_SECRET_KEY=test-secret-key \
+           -e DEBUG=True \
+           -e DB_HOST="" \
+           dcrm-test:latest \
+           manage.py check
+
+       manage.py check vérifie :
+         - La validité de la configuration Django (settings)
+         - La cohérence des modèles
+         - Les erreurs de syntaxe et d'import
+         - Les dépendances entre applications
+
+    3. Suppression de l'image de test pour libérer l'espace disque :
+         docker rmi dcrm-test:latest
+
+  Note: --entrypoint python est nécessaire car entrypoint.sh
+  boucle indéfiniment sur l'attente de MySQL. En le court-circuitant, on
+  appelle directement Python sans passer par la logique de démarrage.
+
+3.3 Stage : build
+------------------
+  - Exécuté uniquement sur la branche main
+  - Navigue dans le dossier dcrm/ puis exécute docker build
+  - Produit l'image locale dcrm-app:latest disponible pour Docker Compose
+  - Le runner shell dispose des droits Docker sur l'hôte
+
+3.4 Stage : deploy
+-------------------
+  - Exécuté uniquement sur la branche main
+  - Injection des secrets depuis les variables CI/CD GitLab :
+
+      mkdir -p dcrm/secrets
+      echo "$DB_PASSWORD"       > dcrm/secrets/db_password.txt
+      echo "$DB_ROOT_PASSWORD"  > dcrm/secrets/db_root_password.txt
+      echo "$DJANGO_SECRET_KEY" > dcrm/secrets/django_key.txt
+
+  - Arrêt propre du stack existant :
+      cd dcrm && docker compose down
+
+  - Redémarrage du stack en arrière-plan :
+      cd dcrm && docker compose up -d
+
+  - Nettoyage automatique (after_script) — exécuté même en cas d'échec :
+      chmod -R 777 dcrm/secrets/ 2>/dev/null || true
+      rm -rf dcrm/secrets/
+
+  Note : le chmod avant rm est nécessaire car les fichiers secrets sont créés
+  avec les droits root par Docker. Sans cette étape, le runner ne peut pas
+  les supprimer et le job suivant échoue au checkout Git.
+
+3.5 Variables CI/CD GitLab
+---------------------------
+Chemin : Settings > CI/CD > Variables
+
+  Variable GitLab      | Fichier créé                 | Usage
+  ---------------------|------------------------------|------------------------
+  DB_PASSWORD          | secrets/db_password.txt      | MDP utilisateur MySQL
+  DB_ROOT_PASSWORD     | secrets/db_root_password.txt | MDP root MySQL
+  DJANGO_SECRET_KEY    | secrets/django_key.txt       | Clé secrète Django
+
+IMPORTANT : Ces variables ne doivent pas apparaître dans le code source.
+            Donc le dossier secrets/ est dans .gitignore.
+            Elles ne transitent jamais en clair dans les logs GitLab.
+
+--------------------------------------------------------------------------------
+4. CHOIX TECHNIQUES ET JUSTIFICATIONS
+--------------------------------------------------------------------------------
+
+4.1 Docker Multi-Stage Build
+------------------------------
+  Choix        : Build en deux étapes — builder (compilation) + runtime
+  Justification: Réduit la taille de l'image finale en excluant les outils de
+                 compilation (build-essential, pkg-config)
+  Bénéfice     : Moins de surface d'attaque, déploiements plus rapides,
+                 image de production plus légère
+
+4.2 Docker Secrets (fichiers montés)
+--------------------------------------
+  Choix        : Secrets passés via fichiers montés en /run/secrets/
+                 plutôt que variables d'environnement
+  Justification: Les variables d'environnement sont visibles via docker inspect.
+                 Les secrets fichiers sont lisibles uniquement par le processus
+                 autorisé
+  Bénéfice     : Meilleure posture de sécurité, compatible Docker Swarm
+                 en production
+
+4.3 Entrypoint Shell avec Attente Active
+-----------------------------------------
+  Choix        : entrypoint.sh boucle jusqu'à ce que MySQL réponde (MySQLdb)
+  Justification: Le healthcheck Docker ne garantit pas que Django peut se
+                 connecter immédiatement. La boucle active garantit la
+                 disponibilité réelle
+  Bénéfice     : Zéro erreur de connexion au démarrage, migrations dans
+                 le bon ordre
+
+4.4 Court-circuit de l'entrypoint en phase de test
+----------------------------------------------------
+  Choix        : --entrypoint python dans le stage test
+  Justification: entrypoint.sh boucle indéfiniment sur l'attente de MySQL.
+                 En phase de test, il n'y a pas de base de données disponible.
+                 On appelle directement Python pour exécuter manage.py check
+  Bénéfice     : Stage test rapide, indépendant de toute infrastructure
+
+4.5 Runner GitLab de Type Shell
+---------------------------------
+  Choix        : Runner shell sur l'hôte (MON-RURRER-2, tag: shell)
+  Justification: Simplifie l'accès au Docker daemon local pour docker build
+                 et docker compose
+  Limite       : Isolation plus faible. En production, préférer DinD ou Kaniko
+
+4.6 chmod avant rm dans after_script
+--------------------------------------
+  Choix        : chmod -R 777 dcrm/secrets/ avant rm -rf
+  Justification: Les fichiers secrets sont créés avec les droits root par Docker.
+                 Le runner gitlab-runner ne peut pas les supprimer directement,
+                 ce qui fait échouer le checkout Git au job suivant
+  Bénéfice     : Nettoyage garanti même en cas d'échec, pipeline stable
+
+4.7 MySQL 8.0 comme Base de Données
+-------------------------------------
+  - Compatibilité native avec mysqlclient (Python) et Django ORM
+  - Image officielle Docker avec healthcheck intégré
+  - Persistance via volume nommé db_data, survit aux redémarrages
+  - Support natif des Docker Secrets pour l'injection sécurisée des credentials
+
+4.8 get_secret() dans settings.py
+-----------------------------------
+  - Lecture prioritaire depuis /run/secrets/<nom>
+  - Fallback sur variable d'environnement si absent
+  - Compatible aussi bien en local (manuel) qu'en CI/CD (GitLab)
+--------------------------------------------------------------------------------
+5. ACCÈS À L'APPLICATION
+--------------------------------------------------------------------------------
+
+5.1 URL et Points d'Entrée
+---------------------------
+  Point d'accès        | URL                          | Description
+  ---------------------|------------------------------|------------------------
+  Application          | http://localhost:8000        | Interface CRM Django
+  Admin Django         | http://localhost:8000/admin  | Panneau d'administration
+  Health (DB)          | mysqladmin ping              | Healthcheck Docker interne
+
+5.2 Identifiants
+-----------------
+  Superutilisateur Django : à créer manuellement après le premier déploiement.
+
+  Paramètre            | Valeur
+  ---------------------|--------------------------------------------------
+  Utilisateur DB       | dcrm_user
+  Mot de passe DB      | Défini via $DB_PASSWORD (variable CI/CD GitLab)
+  Base de données      | dcrm_db
+  Django SECRET_KEY    | Définie via $DJANGO_SECRET_KEY (variable CI/CD)
+
+5.3 Variables d'Environnement
+------------------------------
+  Variable             | Valeur par défaut   | Description
+  ---------------------|---------------------|------------------------------
+  DEBUG                | True                | Mode debug Django
+  DB_HOST              | db                  | Nom du service Docker MySQL
+  DB_NAME              | dcrm_db             | Nom de la base de données
+  DB_USER              | dcrm_user           | Utilisateur MySQL Django
+  ALLOWED_HOSTS        | localhost,127.0.0.1 | Hosts autorisés Django
+
+5.4 Option A — Via GitLab CI/CD (recommandée)
+----------------------------------------------
+  1. Cloner ou  le dépôt GitLab
+  2. Aller dans Settings > CI/CD > Variables
+  3. Ajouter les trois variables :
+       - DB_PASSWORD
+       - DB_ROOT_PASSWORD
+       - DJANGO_SECRET_KEY
+  4. Pousser un commit sur la branche main
+  5. Le pipeline s'exécute automatiquement
+  6. Accéder à http://localhost:8000 sur la machine du runner
+
+
+5.5 Option B — Déploiement Local Manuel
+-----------------------------------------
+  1. Cloner le dépôt :
+       git clone <url-du-depot>
+       cd dcrm/
+
+  2. Créer le dossier secrets/ avec les fichiers :
+       mkdir -p secrets
+       echo 'votre_mot_de_passe_db'   > secrets/db_password.txt
+       echo 'votre_root_password'     > secrets/db_root_password.txt
+       echo 'votre_django_secret_key' > secrets/django_key.txt
+
+  3. Lancer les conteneurs :
+       docker compose up -d --build
+
+  4. Accéder à http://localhost:8000
+
+
+5.6 Commandes Utiles
+---------------------
+  # Lancer l'application manuellement
+  cd dcrm && docker compose up -d
+
+  # Voir les logs en temps réel
+  docker compose logs -f dcrm-app
+
+  # Créer le superutilisateur admin
+  docker exec -it dcrm-app python manage.py createsuperuser
+
+  # Arrêter le stack
+  docker compose down
